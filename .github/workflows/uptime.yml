@@ -1,0 +1,104 @@
+# MarqueTrack uptime check (7 Oct 2026; Telegram 10 Nov 2026).
+# Moved to this PUBLIC repo on 15 Dec 2026 so it uses no GitHub Actions minutes
+# (public repos are free; the private repo ran out of minutes).
+# Secrets stay hidden: they are stored in this repo's settings and GitHub masks
+# them in the logs. The logs only show ok/down for three public addresses.
+# The key below is the public app key that is already in the website's code.
+#
+# The terms promise a restore within 24 hours of becoming aware of an outage,
+# day or night. This is how we become aware: every 10 minutes GitHub checks the
+# website, the landlords page and the sign-in service. If any stays down for
+# about 2 minutes, the run fails.
+# Since 10 Nov 2026 (Max: Jarvis fixes, picture NrwDnR3n…) it also tells Max
+# on Telegram (the MarqueTrack Ops bot): one 🔴 when it goes down, one 🟢 when
+# it is back, never every 10 minutes. It knows by asking GitHub how the last
+# finished run ended. Without the two secrets it just skips the message.
+# Secrets (repo Settings > Secrets and variables > Actions):
+#   TELEGRAM_OPS_BOT_TOKEN, TELEGRAM_OPS_CHAT_ID (same values as Supabase).
+# Fake-outage test: Actions > Uptime > Run workflow > tick simulate_down. It adds
+# a 4th check that must fail, so a "TEST:" 🔴 message is sent. The next normal
+# run sends the 🟢.
+# Keep-alive: GitHub switches off scheduled workflows in a public repo after 60
+# days with no activity, so once a day the last step re-enables this workflow.
+name: Uptime
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      simulate_down:
+        description: 'Add a 4th check that fails, to test the Telegram alert'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # 12: each check can take up to 4x(20s+30s)=200s, so a full outage of all 3 takes ~10 min.
+    timeout-minutes: 12
+    steps:
+      - name: Website, landlords page and sign-in answer
+        env:
+          KEY: sb_publishable_7pwvzdoEbMhSUpYl_Rr7Fw_FZkyZ2i-
+          TG_TOKEN: ${{ secrets.TELEGRAM_OPS_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_OPS_CHAT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          SIMULATE: ${{ inputs.simulate_down }}
+        run: |
+          down=""
+          check() {
+            name="$1"; shift
+            for i in 1 2 3 4; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$@") || code=000
+              if [ "$code" = 200 ]; then echo "ok  $1"; return 0; fi
+              echo "try $i: $1 -> $code"; sleep 30
+            done
+            echo "::error::DOWN $1 (last answer $code)"
+            down="${down:+$down, }$name"
+            return 1
+          }
+          fail=0
+          check "the website" https://marquetrack.com/ || fail=1
+          check "the landlords page" https://marquetrack.com/landlords || fail=1
+          check "sign-in" https://omiompkntlcveeddxvyg.supabase.co/auth/v1/health -H "apikey: $KEY" || fail=1
+          test_prefix=""
+          if [ "$SIMULATE" = true ]; then
+            test_prefix="TEST: "
+            check "TEST (simulated outage)" https://omiompkntlcveeddxvyg.supabase.co/auth/v1/health || fail=1
+          fi
+
+          # How did the last finished run end? (This run is still going.)
+          prev=$(curl -s --max-time 20 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/uptime.yml/runs?status=completed&per_page=1" \
+            | jq -r '.workflow_runs[0].conclusion // "unknown"') || prev=unknown
+          echo "last finished run: $prev"
+          at=$(TZ=Asia/Singapore date +%H:%M)
+          msg=""
+          if [ "$fail" = 1 ] && [ "$prev" != failure ]; then
+            msg="${test_prefix}🔴 MarqueTrack is down at $at: $down not answering for 2 minutes. I'll say when it's back."
+          elif [ "$fail" = 0 ] && [ "$prev" = failure ]; then
+            msg="🟢 MarqueTrack is back at $at. Everything answers again."
+          fi
+          if [ -n "$msg" ] && [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
+            curl -s -o /dev/null -w 'telegram %{http_code}\n' --max-time 20 \
+              "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
+              --data-urlencode "chat_id=$TG_CHAT" --data-urlencode "text=$msg" || echo "telegram send failed"
+          fi
+          exit $fail
+      - name: Keep-alive (about once a day)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only at 00:00-00:09 UTC. Never fails the job: the step above decides that.
+          if [ "$(date -u +%H)" = 00 ] && [ "$((10#$(date -u +%M)))" -lt 10 ]; then
+            curl -s -o /dev/null -w 'keep-alive %{http_code}\n' --max-time 20 -X PUT \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/uptime.yml/enable" || true
+          fi
+          exit 0
